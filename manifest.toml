@@ -1,0 +1,31 @@
+name = "@me/smart-trim"
+version = "0.1.0"
+description = "Strips ANSI/progress noise and structurally compresses verbose test/build/install tool output before it enters context (cache-friendly)."
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./smart_trim.wasm"
+trust = "sandboxed-runtime"
+
+# Run before @std/output-limit (-200) so we see the full raw output and keep
+# errors/failures instead of blind head+tail cutting, and before loop-guard (-300).
+priority = -150
+
+[links]
+wasi = true
+
+[contributes]
+hooks = ["tool.after_execute"]
+
+[permissions]
+middleware_actions = ["tool.result.rewrite"]
+
+[parameters]
+# Final safety cap in bytes after cleaning and structured compression.
+max_bytes = 18000
+# Minimum output bytes before structured test/build/install folding kicks in.
+compact_threshold = 1800
+
+[limits]
+timeout_ms = 2000
+memory_mb = 64
+max_output_bytes = 2097152
