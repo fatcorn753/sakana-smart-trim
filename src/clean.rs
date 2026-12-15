@@ -17,7 +17,7 @@ pub struct TrimParams {
 impl Default for TrimParams {
     fn default() -> Self {
         Self {
-            max_bytes: 18_000,
+            max_bytes: 200_000,
             compact_threshold: 1_800,
         }
     }

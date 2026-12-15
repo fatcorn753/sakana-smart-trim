@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Live A/B benchmark for @me/smart-trim on a realistic Rust cargo-test fix task.
+"""Rigorous n=3 live A/B benchmark for @me/smart-trim (max_bytes=200000).
 
-Creates a Rust crate with 200 unit tests (2 intentionally failing) and runs
-`cargo test` before and after fixing the 2 bugs in src/lib.rs.
+Workload: Realistic Rust build+test loop (200 unit tests, 2 failing bugs to fix,
+plus adding a new helper with 3 unit tests and verifying all 203 tests pass).
+Records model calls, actual `[smart-trim:` trigger count in tool messages, and
+total tool output bytes from the session JSONL.
 """
+import glob
 import json
 import os
 import shutil
+import statistics
 import subprocess
 import time
 
-WORK = os.environ.get("AB_WORK", "/tmp/ab-sakana-smart-trim-rust")
-RUNS = int(os.environ.get("AB_RUNS", "2"))
+WORK = os.environ.get("AB_WORK", "/tmp/ab-smart-trim-v2")
+RUNS = int(os.environ.get("AB_RUNS", "3"))
 
 CARGO_TOML = """[package]
 name = "trim_bench_crate"
@@ -20,7 +24,6 @@ edition = "2021"
 """
 
 LIB_RS = r'''pub fn clamp(val: i32, lo: i32, hi: i32) -> i32 {
-    // BUG 1: returns lo instead of hi when val > hi
     if val < lo {
         lo
     } else if val > hi {
@@ -31,7 +34,6 @@ LIB_RS = r'''pub fn clamp(val: i32, lo: i32, hi: i32) -> i32 {
 }
 
 pub fn normalize_slug(text: &str) -> String {
-    // BUG 2: forgets to trim leading/trailing hyphens
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in text.trim().to_lowercase().chars() {
@@ -117,20 +119,42 @@ mod tests {
 '''
 
 PROMPT = (
-    "まず `cargo test --color=always` を実行して失敗しているテストを確認し、"
-    "src/lib.rs のバグを修正したうえで再度 `cargo test --color=always` を実行して全200テスト通過を確認してください。"
+    "次の手順を順番に行ってください:\n"
+    "1. `cargo test --color=always` を実行して失敗しているテストを確認する。\n"
+    "2. `src/lib.rs` のバグ2件を修正し、`cargo test --color=always` で全200テスト通過を確認する。\n"
+    "3. `pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String`（文字数が max_chars を超えたら先頭 max_chars-1 文字 + '…' を返す。max_chars==0 なら空文字）と、その単体テスト3件を `src/lib.rs` に追加する。\n"
+    "4. `cargo clippy --all-targets --color=always` と `cargo test --color=always` を実行して全203テスト通過を確認する。"
 )
 
-BASE_CFG = """[runtime.tool_activation.modules]
-"@me/code-nav" = false
-
-[runtime.middleware_activation.modules]
+BASE_CFG = """[runtime.middleware_activation.modules]
 "@me/batch-hint" = false
 "@me/dev-gate" = false
 "@me/ctx-diet" = false
 "@me/dedup-read" = false
 "@fatcorn753/loop-guard" = false
 """
+
+def inspect_session(ws_dir):
+    calls = 0
+    trim_triggers = 0
+    tool_bytes = 0
+    for path in glob.glob(f"{ws_dir}/.sakana/sessions/*.jsonl"):
+        if path.endswith(".events.jsonl"):
+            continue
+        with open(path) as f:
+            for line in f:
+                try:
+                    m = json.loads(line)
+                except Exception:
+                    continue
+                if m.get("role") == "assistant":
+                    calls += 1
+                elif m.get("role") == "tool":
+                    c = m.get("content") or ""
+                    tool_bytes += len(c.encode("utf-8"))
+                    if "[smart-trim:" in c:
+                        trim_triggers += 1
+    return calls, trim_triggers, tool_bytes
 
 env = os.environ.copy()
 env["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + env.get("PATH", "")
@@ -140,11 +164,9 @@ order = []
 for i in range(1, RUNS + 1):
     order.extend([("off", i), ("on", i)])
 
+recs = []
 for arm, i in order:
     out_path = f"{WORK}/results/{arm}{i}.json"
-    if os.path.exists(out_path):
-        print(f"skip existing {arm}{i}", flush=True)
-        continue
     d = f"{WORK}/ws-{arm}{i}"
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(f"{d}/src")
@@ -169,10 +191,8 @@ for arm, i in order:
     )
     elapsed = round(time.time() - t0, 1)
 
-    verify = subprocess.run(
-        ["cargo", "test", "-q"], cwd=d, env=env, capture_output=True, text=True
-    )
-    passed_all = verify.returncode == 0
+    verify = subprocess.run(["cargo", "test", "-q"], cwd=d, env=env, capture_output=True, text=True)
+    passed_all = verify.returncode == 0 and "203 passed" in verify.stdout
 
     usage = None
     for line in p.stdout.splitlines():
@@ -183,6 +203,7 @@ for arm, i in order:
         if e.get("type") == "turn.completed":
             usage = e.get("usage")
 
+    calls, trim_triggers, tool_bytes = inspect_session(d)
     cost = None
     uncached = None
     if usage:
@@ -195,12 +216,28 @@ for arm, i in order:
         "arm": arm,
         "run": i,
         "sec": elapsed,
+        "model_calls": calls,
+        "trim_triggers": trim_triggers,
+        "tool_output_bytes": tool_bytes,
         "usage": usage,
         "uncached_input": uncached,
         "passed_all": passed_all,
         "cost_usd": cost,
         "rc": p.returncode,
     }
+    recs.append(rec)
     with open(out_path, "w") as f:
         json.dump(rec, f, ensure_ascii=False, indent=2)
     print(json.dumps(rec, ensure_ascii=False), flush=True)
+
+for arm in ("off", "on"):
+    xs = [r for r in recs if r["arm"] == arm and r["cost_usd"] is not None]
+    costs = [r["cost_usd"] for r in xs]
+    print(
+        f"SUMMARY {arm}: n={len(xs)} cost_mean=${statistics.mean(costs):.5f} "
+        f"cost_sd=${statistics.stdev(costs) if len(costs)>1 else 0:.5f} "
+        f"calls={[r['model_calls'] for r in xs]} triggers={[r['trim_triggers'] for r in xs]} "
+        f"tool_bytes_mean={int(statistics.mean([r['tool_output_bytes'] for r in xs]))} "
+        f"ctx_mean={int(statistics.mean([r['usage']['context_tokens'] for r in xs]))}",
+        flush=True,
+    )

@@ -20,8 +20,9 @@ hooks = ["tool.after_execute"]
 middleware_actions = ["tool.result.rewrite"]
 
 [parameters]
-# Final safety cap in bytes after cleaning and structured compression.
-max_bytes = 18000
+# High safety cap (200 KB) by default: focus on ANSI/progress/test/build noise
+# removal without blind head+tail cutting that can trigger re-read loops.
+max_bytes = 200000
 # Minimum output bytes before structured test/build/install folding kicks in.
 compact_threshold = 1800
 
